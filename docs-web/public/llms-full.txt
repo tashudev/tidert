@@ -4203,7 +4203,7 @@ uses. Setting it also starts the embeddings worker.
 | --- | --- | --- |
 | `knowledge.vector.type` | | `qdrant`, `postgres` (pgvector), `elasticsearch` or `chroma`. |
 | `knowledge.vector.dsn` | `database.dsn` | `postgres`: the database. Empty, with `database.driver: postgres`, the runtime's own; empty on any other driver, the daemon refuses to start. |
-| `knowledge.vector.url` | | Vector server address, for example `http://127.0.0.1:6334` (Qdrant) or `http://127.0.0.1:8000` (Chroma). |
+| `knowledge.vector.url` | | Vector server address, for example `http://127.0.0.1:6334` (Qdrant) or `http://127.0.0.1:8000` (Chroma). Required for Chroma. |
 | `knowledge.vector.api_key` | | Their key. |
 | `knowledge.vector.index_name` | | Name of the collection or index. |
 | `knowledge.vector.tenant` | `default_tenant` | Chroma tenant. |
@@ -19770,6 +19770,8 @@ tools:
           # api_key: "{{secret.CHROMA_API_KEY}}"
 ```
 
+The Chroma URL is required; set it explicitly to avoid contacting the
+TideRT runtime on its default port (8000).
 The tenant and database must exist; use a dedicated database for TideRT.
 The backend honors the runtime egress guard; in managed environments configure
 a reachable HTTPS endpoint rather than a loopback/private address.

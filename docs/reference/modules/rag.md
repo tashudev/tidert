@@ -90,12 +90,12 @@ a reachable HTTPS endpoint rather than a loopback/private address.
 For a local disposable integration environment:
 
 ```sh
-docker run --rm -p 127.0.0.1:8000:8000 chromadb/chroma:1.5.9
+docker run --rm -p 127.0.0.1:8001:8000 chromadb/chroma:1.5.9
 # In another terminal, from runtime/:
-CHROMA_URL=http://localhost:8000 go test ./internal/infrastructure/modules/rag -run '^TestChroma_' -count=1
+CHROMA_URL=http://localhost:8001 go test ./internal/infrastructure/modules/rag -run '^TestChroma_' -count=1
 # Optional daemon scenario with scripted model and deterministic embeddings:
 make build
-CHROMA_URL=http://localhost:8000 TIDE_E2E_BIN=$PWD/bin go test -tags e2e ./e2e -run '^TestKnowledge_ChromaIndexAFolderThenAnswerFromIt$' -count=1
+CHROMA_URL=http://localhost:8001 TIDE_E2E_BIN=$PWD/bin go test -tags e2e ./e2e -run '^TestKnowledge_ChromaIndexAFolderThenAnswerFromIt$' -count=1
 ```
 
 The same settings (`type`, `url`, `tenant`, `database`, optional `api_key`)

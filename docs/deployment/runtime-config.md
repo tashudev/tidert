@@ -385,7 +385,7 @@ uses. Setting it also starts the embeddings worker.
 | --- | --- | --- |
 | `knowledge.vector.type` | | `qdrant`, `postgres` (pgvector), `elasticsearch` or `chroma`. |
 | `knowledge.vector.dsn` | `database.dsn` | `postgres`: the database. Empty, with `database.driver: postgres`, the runtime's own; empty on any other driver, the daemon refuses to start. |
-| `knowledge.vector.url` | | Vector server address, for example `http://127.0.0.1:6334` (Qdrant) or `http://127.0.0.1:8000` (Chroma). Required for Chroma. |
+| `knowledge.vector.url` | | Vector server address, for example `http://127.0.0.1:6334` (Qdrant) or `http://127.0.0.1:8001` (Chroma, which listens on 8000 by default like the runtime: publish it on another port). Required for Chroma. |
 | `knowledge.vector.api_key` | | Their key. |
 | `knowledge.vector.index_name` | | Name of the collection or index. |
 | `knowledge.vector.tenant` | `default_tenant` | Chroma tenant. |
