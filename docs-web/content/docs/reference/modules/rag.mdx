@@ -80,6 +80,8 @@ tools:
           # api_key: "{{secret.CHROMA_API_KEY}}"
 ```
 
+The Chroma URL is required; set it explicitly to avoid contacting the
+TideRT runtime on its default port (8000).
 The tenant and database must exist; use a dedicated database for TideRT.
 The backend honors the runtime egress guard; in managed environments configure
 a reachable HTTPS endpoint rather than a loopback/private address.

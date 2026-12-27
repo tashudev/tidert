@@ -8,13 +8,25 @@ import (
 	"testing"
 )
 
+func TestChroma_URLRequired(t *testing.T) {
+	for _, raw := range []string{"", " \t\n"} {
+		be, err := newBackend(Config{Backend: Backend{Type: "chroma", URL: raw}})
+		if be != nil {
+			defer be.Close()
+		}
+		if err == nil || err.Error() != "rag/chroma: url is required" || be != nil {
+			t.Errorf("missing URL %q: backend=%v, err=%v", raw, be, err)
+		}
+	}
+}
+
 func TestChroma_URLValidation(t *testing.T) {
 	for _, raw := range []string{"file:///tmp/chroma", "http://user:pass@localhost:8000", "http://localhost:8000?token=x", "http://localhost:8000#frag"} {
 		if _, err := newChromaBackend(Backend{URL: raw}); err == nil {
 			t.Errorf("accepted invalid URL %q", raw)
 		}
 	}
-	if _, err := newChromaBackend(Backend{Tenant: ".."}); err == nil {
+	if _, err := newChromaBackend(Backend{URL: "http://localhost:8000", Tenant: ".."}); err == nil {
 		t.Fatal("accepted invalid tenant")
 	}
 }

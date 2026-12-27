@@ -35,3 +35,14 @@ func TestValidate_KnowledgeChroma(t *testing.T) {
 		t.Fatalf("chroma config: %v", err)
 	}
 }
+
+func TestValidate_KnowledgeChromaRequiresURL(t *testing.T) {
+	for _, url := range []string{"", " \t"} {
+		cfg := LocalDefaults()
+		cfg.Knowledge.Vector = VectorStore{Type: "chroma", URL: url}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "knowledge.vector.url") {
+			t.Errorf("missing Chroma URL %q must be refused at start, got %v", url, err)
+		}
+	}
+}

@@ -137,7 +137,7 @@ mcp:
 #   vector:
 #     type: postgres            # qdrant, postgres (pgvector), elasticsearch or chroma
 #     # dsn: postgres://...     # empty with postgres = the database above
-#     # url: http://127.0.0.1:6334
+#     # url: http://127.0.0.1:6334  # required for chroma (use its own server address)
 #     # api_key: ...
 #     # tenant: default_tenant      # chroma only
 #     # database: default_database # chroma only

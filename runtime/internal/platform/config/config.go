@@ -940,7 +940,11 @@ func (v VectorStore) validate(dbDriver string) error {
 				return fmt.Errorf("config: knowledge.vector.type is postgres with no dsn, so it would use the runtime's own database, which is %q, not Postgres: set knowledge.vector.dsn to a Postgres database with pgvector, or use qdrant, elasticsearch or chroma", dbDriver)
 			}
 		}
-	case "qdrant", "elasticsearch", "elastic", "es", "chroma":
+	case "chroma":
+		if strings.TrimSpace(v.URL) == "" {
+			return fmt.Errorf("config: knowledge.vector.url is required for chroma")
+		}
+	case "qdrant", "elasticsearch", "elastic", "es":
 	default:
 		return fmt.Errorf("config: knowledge.vector.type %q is not one of postgres, qdrant, elasticsearch, chroma", v.Type)
 	}

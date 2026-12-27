@@ -30,7 +30,7 @@ type chromaBackend struct {
 func newChromaBackend(cfg Backend) (VectorBackend, error) {
 	raw := strings.TrimSpace(cfg.URL)
 	if raw == "" {
-		raw = "http://localhost:8000"
+		return nil, fmt.Errorf("rag/chroma: url is required")
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "http://" + raw
