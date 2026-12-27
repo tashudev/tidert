@@ -4903,6 +4903,32 @@ The sign-in screen offers what `config.json` enables:
   is typed into the browser. See
   [A one-time sign-in link](/docs/gateway/access#a-one-time-sign-in-link-on-this-machine).
 
+## Find your way around
+
+![Search with Ctrl K: type a model name and open it](/video/gateway/clip-search.mp4)
+
+The sidebar groups the pages in four parts:
+
+| Part | Pages |
+| --- | --- |
+| **Monitor** | Overview, Traces, Sessions, Usage, Users, Apps |
+| **Configure** | Providers, Credentials, Models, Routing, Plans, API Keys |
+| **Analyze** | Datasets, Experiments, Compare, and Replays in the enterprise edition |
+| **System** | Alerts, Audit, Settings |
+
+When an alert rule is firing, the Alerts item shows how many, so you see it
+from every page. The button at the top left folds the sidebar down to its
+icons, and its edge can be dragged to make it wider or narrower.
+
+**Search** (`Ctrl K`, or `⌘ K` on a Mac) finds a page, a user by email or
+name, a model or an app as you type. Paste a trace id and it opens that
+trace. It also switches the theme and opens this documentation.
+
+The button at the top right switches between the dark theme, the default,
+and the light one. The choice is kept in this browser. Every screenshot in
+these pages exists in both themes, and the one shown follows the theme of
+this site.
+
 ## Put your brand on it
 
 With no brand set, the dashboard shows TideRT: its mark, its name, "Gateway"
@@ -4987,7 +5013,7 @@ variable is set.
 Source: https://tidert.dev/docs/gateway/gateway-index
 ========================================================================
 
-![The gateway dashboard: spend, requests, tokens and active users over the last 30 days](/img/gateway/overview.webp)
+![A tour of the gateway dashboard: the Overview, a trace replayed and what it cost, sessions, usage and Compare](/video/gateway/tour.mp4)
 
 ## What it does
 
@@ -5042,9 +5068,24 @@ on top of the provider cost, and evaluation runs (the Replays page).
 Source: https://tidert.dev/docs/gateway/get-started
 ========================================================================
 
+## The fastest way: `tide dev`
+
+```bash
+curl -fsSL https://get.tidert.dev | bash
+tide dev
+```
+
+`tide dev` starts the gateway, its dashboard and the runtime on this machine,
+then opens the dashboard on its setup: a database, your account, a provider
+and its key, its models, then an API key with the command of a first call.
+That is steps 2 to 6 below, in one screen each:
+[Install](/docs/install#its-setup) shows them. The rest of this page does the
+same by hand, on a gateway you start yourself.
+
 ## 1. Run the gateway and its dashboard
 
-The quickstart starts the runtime, the gateway and the dashboard together:
+With Docker, the quickstart starts the runtime, the gateway and the dashboard
+together:
 
 ```bash
 git clone https://github.com/tidert/tidert.git
@@ -5132,7 +5173,7 @@ URL cannot be used to reach your internal network.
 Go to **Credentials → Add credential**, pick the provider, give the key a label
 and a tier, and paste it.
 
-![The New credential dialog, with the pro tier selected](/img/gateway/dialog-credential.webp)
+![The New credential dialog for OpenAI: the provider, a label, a tier and the key](/img/gateway/dialog-credential.webp)
 
 The key is encrypted with the gateway's master key (`TIDE_GATEWAY_MASTER_KEY`)
 before it is stored. From now on the dashboard only shows a masked value.
@@ -5485,8 +5526,9 @@ Source: https://tidert.dev/docs/gateway/monitor
 
 The **Monitor** pages answer three questions: what is happening right now,
 where did the money go, and what exactly did this agent do. The screenshots
-on this page come from a gateway in production; names, emails and messages
-were replaced before they were taken.
+show a gateway filled with invented demo data: six apps, fourteen users and
+two months of calls. The script that makes it is in the repository, in
+`docs-web/screenshots`.
 
 The pages that sum a period have a period picker with a custom range, and
 most have a **vs previous** switch that compares each figure with the period
@@ -5517,32 +5559,63 @@ recorded too, at no cost, with the reason.
 
 ## Overview
 
-![Overview: spend, requests, tokens, active users and cache, with the live panel](/img/gateway/overview.webp)
+![The Overview: eight figures, spend per day, what needs attention, live calls, top users and apps](/img/gateway/overview.webp)
 
-The top row sums the period: spend, requests, tokens (input, output and how
-much was read from the provider's cache) and active users. Below it, four tabs:
+On a screen of 1280 × 720 or larger, the Overview fits without scrolling.
 
-- **Live** – calls in progress, calls per minute, spend, latency and errors
-  over the last 60 seconds, and the conversations at work: a conversation shows
-  as soon as its first call starts, and stays for 5 minutes after its last one.
-  The gateway pushes this view every second from memory, so it costs nothing on
-  the path of a call. With several instances on one PostgreSQL database, each
-  instance shares its part through the database only while someone is
-  watching, and the view adds them up. The 5 most recent conversations show;
-  the Sessions page lists them all.
-- **Anomalies** – users whose spend yesterday was far from their usual level
-  over the 14 days before.
-- **Spend cap** – progress towards the gateway-wide cap, when one is set
-  (`TIDE_GATEWAY_GLOBAL_COST_CAP_USD`).
+The top row sums the period, each figure compared with the period before when
+**vs previous** is on:
+
+| Figure | What it counts |
+| --- | --- |
+| Spend | What the calls were billed. |
+| Requests | Calls that went through the gateway. |
+| Failed calls | Calls that ended in an error, and their share of all calls. |
+| Avg latency | The average time of a call, the provider's answer included. |
+| Tokens | All the tokens, with the output under them. Hover the card for the input, the output and what was read from cache. |
+| From cache | The share of input tokens read from the provider's cache, and how many tokens that is. |
+| Active users | People who made at least one call. |
+| Tool calls | Tool calls and how many failed, counted from traces. |
+
+The gateway measures every figure on its own, except **Tool calls**: it learns
+about tools from the traces an app sends (`POST /v1/traces`, OpenTelemetry).
+The TideRT runtime sends them by itself; with no trace received the card shows
+a dash, never 0. Traces are kept 7 days by default
+(`TIDE_GATEWAY_TRACES_RETENTION_DAYS`): over a longer period the card says
+since when it counts.
+
+Below, **Spend per day** sits next to **Needs attention**, which lists only
+what calls for an action: a failing health check, a blocked provider key,
+a spend cap past 80 % or reached, users whose spend yesterday was far from
+their usual level over the 14 days before, then the failure causes still open
+in the period, most frequent first. Each opens what it is about. Its last line
+opens three sheets:
+
 - **Health** – the gateway's own services and the state of each provider key.
+- **Spend cap** – progress towards the gateway-wide cap, where it is set or
+  turned off (`TIDE_GATEWAY_GLOBAL_COST_CAP_USD`).
+- **Anomalies** – the users whose spend moved, with how far.
 
-Further down: spend per day, the top users by spend and the spend by app.
+The bottom row shows **Live**, the **top 5 users by spend** and the **top 5
+applications**. Live shows the calls in progress, the calls per minute and the errors over
+the last 60 seconds, and lists the conversations at work: a conversation shows as
+soon as its first call starts, and stays for 5 minutes after its last one. The
+gateway pushes this view every second from memory, so it costs nothing on the
+path of a call. With several instances on one PostgreSQL database, each
+instance shares its part through the database only while someone is watching,
+and the view adds them up. The Sessions page lists every conversation, and
+Usage every request.
 
-![Spend per day, top users and spend by application](/img/gateway/overview-2.webp)
+![Live: calls in progress, calls per minute, errors and the conversations at work](/video/gateway/clip-live.mp4)
+
+Before the first call, the Overview says what is missing. With no provider or
+no model yet, it leads back to the setup. Once both exist, it gives the two
+ways to make a first call, from code with `curl` or from an agent with `tide`,
+and turns into the full page by itself when the call arrives.
 
 ## Traces
 
-![The Traces list, filtered on one model](/img/gateway/traces.webp)
+![The Traces list: one row per turn, with its user, app, session, duration, steps, errors and cost](/img/gateway/traces.webp)
 
 A trace is one turn: the user's message and every model call and tool call it
 caused. The list shows who, which app, how long, how many steps, how many
@@ -5553,15 +5626,36 @@ The **Tools**, **Models**, **Failures** and **Feedback** tabs above the list
 regroup the same calls: which tools fail or flood the context, which models are
 slow, every failed step, and the ratings users gave.
 
+**Tools** lists every tool the agents called, with how often, how often it
+failed, how much context its result added to the next model call and how long
+it took. **What to look at first** names a tool that fails often, loops,
+floods the context or does not exist.
+
+![The Tools tab: every tool, its failures, the context it adds and its latency](/img/gateway/traces-tools.webp)
+
+**Failures** groups the failed steps by cause: what failed, why, how many
+times, in how many conversations and for how many users, and since when. Each
+cause can be marked resolved; if it fails again after that, it shows as
+**Regressed**. **Latest** opens the last trace where it happened.
+
+![The Failures tab: failed steps grouped by cause, each cause opening on its failures](/video/gateway/clip-failures.mp4)
+
 ### One trace
 
-![A trace: the waterfall of model and tool calls, with cost and context size](/img/gateway/trace.webp)
+![A trace: the waterfall of model and tool calls, a failed tool call opened, then the context and the cost of the turn](/video/gateway/clip-trace.mp4)
 
 The header sums the turn and points out what stands out: failures, a tool
 called many times, the share of input read from cache, the peak context and the
 slowest call. The waterfall shows each step on a time axis, with its cost and
 how much context it added. Click a step to see its input and output (when
 `TIDE_GATEWAY_TRACES_CONTENT=true`).
+
+The play button replays the turn, at 2× by default: the steps appear in the
+order they ran, the totals above count up with them, and the **Context** lanes
+show what each agent's next model call receives. Pause, restart, or pick a
+speed from 0.5× to 8×. **Errors only** keeps the steps that failed.
+
+![Replaying a trace: steps appear in the order they ran, with the context of each agent](/video/gateway/clip-replay.mp4)
 
 The **Context** tab plots the context sent on each model call against the
 model's window:
@@ -5672,11 +5766,77 @@ spend for the rest of the period.
 
 ## Apps
 
-![Apps: requests, tokens, cost, users, agents and sessions per app](/img/gateway/apps.webp)
+An app is the product a call comes from: a support assistant, a sales agent, an
+internal copilot. The gateway reads it from the request headers, in this order:
 
-One row per `X-Runtime-App-Id`, with its requests, tokens, cost, users, agents,
-sessions and average latency. Open an app to see its own users, agents and
-conversation depth.
+| Header | Who sends it |
+| --- | --- |
+| `X-Runtime-App-Id` | The TideRT runtime, for every call its agents make. |
+| `X-App-Id` | Any other client: an OpenAI SDK, a script, `curl`. |
+| `X-Title` | Clients that already send it for OpenRouter. |
+
+Chat, Messages, Responses and embeddings calls read the three headers; audio
+calls read `X-Runtime-App-Id` only. A call with none of them counts in every
+total, but in no app.
+
+**Tag an app** gives the header ready to paste for TypeScript, Python and
+`curl`, pointed at this gateway and at one of its models:
+
+![Tag an app: the X-App-Id header in TypeScript, Python and curl](/img/gateway/dialog-tag-app.webp)
+
+### Every app
+
+![Apps: spend, requests, tokens, cost per call, users, agents, sessions and latency per app](/img/gateway/apps.webp)
+
+The cards sum the period: how many apps were active, what their calls were
+billed and the cost of a call on average, how many calls carried an app, and
+their input and output tokens.
+
+The table has one row per app, sorted by spend: its share of the spend, its
+requests, its tokens with the input and output, the cost of a call, its users,
+agents and sessions, its average latency and its last call. Click a column to
+sort by it. The icon at the end of a row opens the app in the Pivot table.
+
+### One app
+
+![One app: opened from the list, then the chart switched to requests and the view narrowed to one user](/video/gateway/clip-app.mp4)
+
+| Card | What it counts |
+| --- | --- |
+| Spend | What the app's calls were billed, and the cost of a call. |
+| Requests | Its calls, and how many models served them. |
+| Tokens | Input and output tokens. |
+| From cache | The share of input tokens read from the provider's cache. |
+| Avg latency | The average time of a call. |
+| Success rate | The calls that ended without an error, with the failed ones and the users. |
+
+**Daily activity** draws the spend, the requests or the tokens of each day.
+**Models used** ranks the models on the same measure, with their share.
+
+**Top users** lists who uses the app. **Scope** narrows the whole page to one
+person: the cards, the chart, the models, the agents and the requests. The
+filter stays in the address, so a link keeps it; the cross next to it removes
+it.
+
+**Top agents** shows the agents the calls came from, with their requests,
+tokens, spend and latency. It appears once the app has agent calls.
+
+**Conversation depth** counts the calls of each conversation: how many
+conversations, how many ended after one call, the average, the median, the
+95th percentile and the longest. A longest conversation above 50 calls is
+highlighted: an agent may be looping. It appears once the app has
+conversations, that is calls sent with a session id.
+
+![Recent requests: time, user, provider, model, session, tokens, latency, cost and status](/img/gateway/app-requests.webp)
+
+**Recent requests** lists the app's last 25 calls: who made it, the provider
+that served it and the model as it was called, the conversation it belongs to,
+its tokens with the part read from cache, its latency, its cost, and **OK** or
+the error. A session opens on the Sessions page.
+
+**Open in Pivot** takes the app to the Pivot table, to cross it with any other
+dimension. The period is the one picked at the top right, the same as on the
+other pages.
 
 
 ========================================================================
@@ -5741,7 +5901,7 @@ in `target`.
 
 ### Pivot
 
-![Pivot table: tokens by provider and model](/img/gateway/pivot.webp)
+![Pivot table: cost by user and app](/img/gateway/pivot.webp)
 
 The **Pivot** tab of **Usage** crosses any two dimensions of every call: user,
 app, agent, end user, API key, model, provider, the provider that answered,
@@ -5759,7 +5919,7 @@ CSV or JSON. The presets are the questions people ask most.
 
 ### Compare
 
-![Compare: re-price past traffic on other models](/img/gateway/compare.webp)
+![Compare: past traffic re-priced on other models, then speed and reliability per provider](/video/gateway/clip-compare.mp4)
 
 Pick the model you use today and up to 20 others: the gateway reprices every
 call that model really served in the period with each candidate's prices, the
@@ -5792,6 +5952,8 @@ grouped by experiment and compared variant by variant.
 
 ### Datasets and replays
 
+![Datasets: keep conversations as test cases](/img/gateway/datasets.webp)
+
 A **dataset** is a set of past conversations kept as test cases. Add one from
 a trace, a session, a failure or a bad rating with **Add to a dataset**.
 
@@ -5800,7 +5962,7 @@ agent, and shows each message beside what it cost and did the first time.
 
 ## Audit
 
-![Audit: the timeline of plan, model and provider changes](/img/gateway/audit.webp)
+![Audit: every change, who made it, the fields sent and whether it went through](/img/gateway/audit.webp)
 
 Every change made through the console or the admin API is written to the
 audit log: who made it (the account or the key), what it touched (the object
@@ -5877,7 +6039,7 @@ A **plan** sets how much each of its users may consume, and which provider
 keys they may consume it from. Every user has exactly one plan: the one you
 assign, or else the **default plan**.
 
-![Plans: a default free plan and a pro plan](/img/gateway/plans.webp)
+![Plans: Starter, the default for new users, then Pro and Enterprise](/img/gateway/plans.webp)
 
 ## Create a plan
 
@@ -10005,34 +10167,118 @@ Windows (x64; Windows on Arm runs it through its built-in emulation), in PowerSh
 iex "& { $(irm https://get.tidert.dev/install.ps1) }"
 ```
 
-Both check each archive against the release's checksums, install `tide`, `tided`
-and `tide-gateway` (in `~/.local/bin`, or `%LOCALAPPDATA%\tide\bin` added to
-your `PATH` on Windows), write a starting config (`~/.tide/config.yaml`,
-or `%APPDATA%\tide\config.yaml` on Windows) and register `tided` as a service
-(on Windows, from an administrator terminal). Set `TIDE_VERSION=v0.5.0` to pick
-a version, `TIDE_SKIP_SERVICE=1` to skip the service.
+The installer checks each archive against the release's checksums, installs
+`tide`, `tided` and `tide-gateway` in `~/.local/bin` (`%LOCALAPPDATA%\tide\bin`
+on Windows), adds that folder to your `PATH` and ends with the command to run
+next:
 
-Start the service with `tided -config ~/.tide/config.yaml start`, or run the
-runtime in a terminal with `cd ~/.tide && tided -config ~/.tide/config.yaml run`.
-`tide status` checks that it answers on `http://127.0.0.1:8000`. The starting
-config keeps its database in `tide.db`, relative to the directory `tided` runs
-from (`~/.tide` for the service): run every `tided` command from there, or set
-`database.dsn` to an absolute path. Then follow [Getting started](/docs/language/getting-started).
+```text
+✓ TideRT v0.7.2 is ready
+✓ /home/you/.local/bin added to your PATH in /home/you/.bashrc
+
+  Start it:   /home/you/.local/bin/tide dev
+              (or tide dev in a new terminal)
+```
+
+On Linux and macOS it writes one line to the startup file of your shell:
+`~/.bashrc` for bash (`~/.bash_profile` on macOS), `~/.zshrc` for zsh,
+`~/.config/fish/conf.d/tide.fish` for fish, `~/.profile` for any other. A new
+terminal finds `tide`; the one you installed from cannot, as the installer runs
+in a process of its own, so it gives the full command for it. On Windows it adds
+the folder to your user `PATH` and to the terminal you are in, where `tide dev`
+works at once. Running the installer again adds nothing twice.
+
+| Variable | Effect |
+| --- | --- |
+| `TIDE_VERSION=v0.7.2` | installs that version instead of the latest |
+| `TIDE_NO_MODIFY_PATH=1` | leaves your `PATH` and your shell files alone: the installer prints the line to add |
+| `TIDE_SKIP_SERVICE=1` | does not register `tided` as a service |
+
+They go before `bash`: `curl -fsSL https://get.tidert.dev | TIDE_NO_MODIFY_PATH=1 bash`.
+On Windows, set them first: `$env:TIDE_NO_MODIFY_PATH = "1"`.
 
 ## Runtime, gateway and dashboard in one command
-
-Once installed:
 
 ```bash
 tide dev
 ```
 
-```
+```text
   ✓ runtime    http://127.0.0.1:8000
-  ✓ gateway    http://127.0.0.1:8013   (8002 is taken by another program)
-  ✓ dashboard  http://127.0.0.1:8013/dashboard/
+  ✓ gateway    http://127.0.0.1:8002
+  ✓ dashboard  http://127.0.0.1:8002/dashboard/
+  data in ~/.tide/dev · gateway database: SQLite
+  ✓ local models the gateway may call: Ollama :11434, LM Studio :1234, llama.cpp :8080
+  ! vLLM's usual port 8000 is also a TideRT port, so it stays closed: start vLLM on another port and add --local-model 127.0.0.1:PORT
   ✓ dashboard opened in your browser, signed in
+
+Logs in ~/.tide/dev/logs · Ctrl+C stops everything
 ```
+
+### Its setup
+
+The first launch opens the [setup](/docs/gateway/access#the-first-launch-setup)
+in the dashboard. Every step can be skipped and done later from its page.
+
+1. **Database.** SQLite in `~/.tide/dev`, with nothing to install, or your
+   own Postgres.
+2. **Your account.** A username (`admin` unless you change it) and a password
+   of 12 characters or more, to sign in to the dashboard.
+3. **A provider.** Pick one in the list and paste its key: the gateway checks
+   it with the provider before keeping it. A model running on your machine
+   with Ollama, LM Studio or llama.cpp needs no key.
+4. **Its models.** The list comes from the provider itself. Tick the models
+   your apps may call: each is added with its price when the public price
+   lists have it. A model on your machine needs no price.
+5. **Ready.** Create an API key there: the page gives the command of a first
+   call, with the key in it, written `$TIDE_KEY` below. The key is shown
+   once; it is listed on **API Keys**.
+
+```bash
+curl http://127.0.0.1:8002/v1/chat/completions \
+  -H "Authorization: Bearer $TIDE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen2.5:7b", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+The call shows up in **Traces** with its messages, its tokens and its cost.
+Any OpenAI SDK works the same way: its base URL is the gateway's `/v1`.
+
+### Your first agent
+
+Save this as `my-app/app.yaml`, with a model you added during the setup:
+
+```yaml
+schema_version: 1
+
+app:
+  app_id: my-app
+  name: My App
+  version: "0.1.0"
+
+agents:
+  - id: main
+    brain:
+      model: qwen2.5:7b
+    system_prompt: You are a helpful assistant. Be concise.
+```
+
+```bash
+tide install ./my-app
+tide chat my-app
+```
+
+The agent calls its model through the gateway, which holds the provider
+keys: the app carries none, and each of its calls is in **Traces** too.
+[Getting started](/docs/language/getting-started) goes on from there: tools,
+sessions, approvals.
+
+A model served by Ollama answers with a 4096-token window unless you give it
+more, and cuts anything longer without an error: an agent with tools often
+passes that. [Getting started](/docs/language/getting-started#before-you-start)
+shows how to give it a larger window.
+
+### What `tide dev` does
 
 - `tide dev` starts `tided` and `tide-gateway` on this machine alone
   (`127.0.0.1`). The runtime's `workers.llm.gateway_url` points at that
@@ -10058,17 +10304,32 @@ tide dev
 - **The browser** opens the dashboard with a
   [one-time sign-in link](/docs/gateway/access#a-one-time-sign-in-link-on-this-machine).
   `--no-open` skips the browser; `--print-link` prints that link instead
-  (it works once, for 2 minutes).
+  (it works once, for 2 minutes). On a machine with no browser, such as a
+  server over SSH or a container, it says so and keeps running: run
+  `tide dev --print-link` from a second terminal to get a link.
 - **Before it talks to either service, it checks that the service is its
   own:** the gateway must give the instance id it was started with, and the
   runtime must publish the key `tide dev` holds. Anything else on those ports
   stops it.
-- **The first launch** opens the [setup](/docs/gateway/access#the-first-launch-setup):
-  the gateway's database (SQLite by default, or your Postgres), your account,
-  a first provider with its key, then its models. Every step can be skipped.
 - **Run it again** while it runs: it opens the dashboard once more. Ctrl+C
   stops both. `tide status` and `tide chat` find its runtime without any
   setting.
+
+## The runtime as a service
+
+On a server, run the runtime on its own. The installer registers `tided` as a
+service for your user when the machine has a service manager (on Windows,
+from an administrator terminal); `TIDE_SKIP_SERVICE=1` skips it. It also
+writes a starting config, `~/.tide/config.yaml` (`%APPDATA%\tide\config.yaml`
+on Windows).
+
+Start the service with `tided -config ~/.tide/config.yaml start`, or run the
+runtime in a terminal with `cd ~/.tide && tided -config ~/.tide/config.yaml run`.
+`tide status` checks that it answers on `http://127.0.0.1:8000`. The starting
+config keeps its database in `tide.db`, relative to the directory `tided` runs
+from (`~/.tide` for the service): run every `tided` command from there, or set
+`database.dsn` to an absolute path. Its data stays apart from `tide dev`'s,
+so both can run side by side.
 
 ## With Docker: runtime, gateway and dashboard
 
@@ -14936,6 +15197,13 @@ Source: https://tidert.dev/docs/language/getting-started
 ========================================================================
 
 ## Before you start
+
+Already running [`tide dev`](/docs/install#runtime-gateway-and-dashboard-in-one-command)?
+Its runtime answers and its gateway serves the models you added during the
+setup: skip to [Your first app](#your-first-app), and in the YAML keep only
+`model` under `brain`, with the name of one of those models, as in
+[Your first agent](/docs/install#your-first-agent). The steps below run the
+runtime on its own, calling Ollama directly.
 
 1. [Install TideRT](/docs/install). The installer puts `tided` (the
    runtime) and `tide` (the command line) in `~/.local/bin` and writes a

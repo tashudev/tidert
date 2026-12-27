@@ -55,6 +55,40 @@ fetch() {
   fi
 }
 
+path_files() {
+  case "$(basename "${SHELL:-}")" in
+    zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
+    bash)
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "$HOME/.bash_profile"
+      else
+        echo "$HOME/.bashrc"
+      fi
+      ;;
+    fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/tide.fish" ;;
+    *) echo "$HOME/.profile" ;;
+  esac
+}
+
+add_to_path() {
+  [[ -z "${TIDE_NO_MODIFY_PATH:-}" ]] || return 1
+  local file dir line
+  file=$(path_files)
+  dir="$BIN_DIR"
+  [[ "$dir" == "$HOME"/* ]] && dir="\$HOME${dir#"$HOME"}"
+  if [[ "$file" == *.fish ]]; then
+    line="contains \"${dir}\" \$PATH; or set -gx PATH \"${dir}\" \$PATH"
+  else
+    line="export PATH=\"${dir}:\$PATH\""
+  fi
+  PATH_FILE="$file"
+  PATH_NOTE="already in your PATH from"
+  grep -qsF "$line" "$file" && return 0
+  mkdir -p "$(dirname "$file")" || return 1
+  { [[ -s "$file" ]] && [[ -n "$(tail -c1 "$file")" ]] && printf '\n'; printf '%s\n' "$line"; } >>"$file" || return 1
+  PATH_NOTE="added to your PATH in"
+}
+
 main() {
   need tar
   [[ -n "$ASSETS_DIR" ]] || need curl
@@ -104,20 +138,35 @@ main() {
     ok "configuration written to ${config}"
   fi
 
-  if [[ -z "${TIDE_SKIP_SERVICE:-}" ]]; then
-    if "${BIN_DIR}/tided" -config "$config" install >/dev/null 2>&1; then
-      ok "tided registered as a service for this user: tided -config ${config} start"
-    else
-      warn "tided was not registered as a service; run it with: tided -config ${config} run"
-    fi
+  local service=""
+  if [[ -z "${TIDE_SKIP_SERVICE:-}" ]] && "${BIN_DIR}/tided" -config "$config" install >/dev/null 2>&1; then
+    service="tided -config ${config} start"
   fi
 
+  local tide="tide" later=""
+  PATH_FILE="" PATH_NOTE=""
   printf '\n'
   ok "TideRT ${TAG} is ready"
   if [[ ":$PATH:" != *":${BIN_DIR}:"* ]]; then
-    warn "${BIN_DIR} is not in your PATH; add it: export PATH=\"${BIN_DIR}:\$PATH\""
+    tide="${BIN_DIR}/tide"
+    if add_to_path; then
+      ok "${BIN_DIR} ${PATH_NOTE} ${PATH_FILE}"
+      later="or tide dev in a new terminal"
+    else
+      warn "${BIN_DIR} is not in your PATH: add this line to your shell profile to type tide alone"
+      printf '    export PATH="%s:$PATH"\n' "$BIN_DIR"
+    fi
   fi
-  printf '\n  Start the runtime:   tided -config %s run\n  Check it answers:    tide status\n  Next steps:          https://github.com/%s#quick-start\n\n' "$config" "$REPO"
+  printf '\n  Start it:   %s dev\n' "$tide"
+  [[ -z "$later" ]] || printf '              (%s)\n' "$later"
+  printf '\n'
+  printf '  It starts the runtime, the gateway and the dashboard on this machine and\n'
+  printf '  opens the dashboard on its setup page. Ctrl+C stops everything.\n\n'
+  printf '  Guide:      https://tidert.dev/docs/install\n'
+  if [[ -n "$service" ]]; then
+    printf '  Service:    tided is also registered to run the runtime alone: %s\n' "$service"
+  fi
+  printf '\n'
 }
 
 main "$@"

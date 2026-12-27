@@ -60,15 +60,28 @@ vi.mock("@/lib/api/usage", () => ({
     data: {
       has_more: !opts.cursor,
       next_cursor: opts.cursor ? undefined : "page-2",
-      summary: { requests: 40, prompt_tokens: 100000, cache_read_tokens: 90000, completion_tokens: 2000, cost_usd: 30, distinct_users: 1 },
+      summary: { requests: 40, prompt_tokens: 100000, cache_read_tokens: 90000, completion_tokens: 2000, cost_usd: 30, distinct_users: 1, errors: 2, avg_latency_ms: 1500 },
       items: [{ id: "1", created_at: new Date().toISOString(), user_id: "acme:fred", app_id: "support-assistant", session_id: "cfd50750-aaaa", prompt_tokens: 49760, cache_read_tokens: 49580, completion_tokens: 300, cost_usd: 0.0075 }],
     },
     };
   },
 }));
 
+const traced = { tools: [{ name: "crm.lookup", calls: 9, errors: 3, cost_usd: 0, avg_ms: 0, p50_ms: 0, p95_ms: 0, max_ms: 0, top_errors: [] }, { name: "web.search", calls: 3, errors: 0, cost_usd: 0, avg_ms: 0, p50_ms: 0, p95_ms: 0, max_ms: 0, top_errors: [] }] };
+vi.mock("@/lib/api/traces", () => ({
+  useTraceStats: () => ({ data: { hours: 720, models: [], spans: 12, complete: true, tools: traced.tools } }),
+  useTraceFailures: () => ({
+    data: {
+      causes: [
+        { kind: "tool", step: "crm.lookup", code: "timeout", message: "upstream timed out", count: 7, traces: 5, sessions: 3, users: 2, first_ns: 0, last_ns: 0, per_day: {}, recent_traces: [], status: "open" },
+        { kind: "model", step: "claude", code: "overloaded", message: "", count: 2, traces: 2, sessions: 1, users: 1, first_ns: 0, last_ns: 0, per_day: {}, recent_traces: [], status: "resolved" },
+      ],
+    },
+  }),
+}));
+
 describe("overview", () => {
-  it("shows what the period cost, compared with the previous one, who spent it and the latest requests", () => {
+  const show = () =>
     render(
       <QueryClientProvider client={new QueryClient()}>
         <MemoryRouter>
@@ -76,88 +89,90 @@ describe("overview", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    expect(screen.getAllByText("$30.00").length).toBeGreaterThan(0);
+
+  it("shows what the period cost, compared with the previous one, who spent it and on which application", () => {
+    show();
     const card = (label: string) => screen.getByRole("group", { name: label });
     const spend = card("Spend");
     expect(spend).toHaveTextContent("$30.00");
-    expect(spend).toHaveTextContent("+50%vs the 30 days before");
-    expect(card("Read from cache")).toHaveTextContent("90%");
-    expect(card("Read from cache")).toHaveTextContent("+40 pts");
+    expect(spend).toHaveTextContent("+50%");
+    expect(spend.querySelector("[title]")?.getAttribute("title")).toContain("the 30 days before");
+    expect(card("From cache")).toHaveTextContent("90%");
+    expect(card("From cache")).toHaveTextContent("+40 pts");
     expect(card("Active users")).toHaveTextContent("−50%");
     expect(card("Tokens")).toHaveTextContent("12k");
-    expect(card("Tokens")).toHaveTextContent("10k in (9.0k from cache) · 2.0k out · includes 2 requests not measured: the provider sent no usage and the model has no public tokenizer");
+    expect(card("Tokens")).toHaveTextContent("2.0k output");
+    expect(card("Tokens")).not.toHaveTextContent("from cache");
+    expect(card("Tokens").getAttribute("title")).toBe("10k in (9.0k from cache) · 2.0k out · includes 2 requests not measured: the provider sent no usage and the model has no public tokenizer");
     expect(screen.getByText("Spend per day")).toBeTruthy();
-    const requestsTab = screen.getByRole("tab", { name: /Requests/ });
-    expect(screen.getByRole("tab", { name: /Conversations/ }).getAttribute("aria-selected")).toBe("true");
-    fireEvent.mouseDown(requestsTab);
-    expect(requestsTab.getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByText("All requests →")).toBeTruthy();
-    expect(screen.getAllByText("support-assistant").length).toBeGreaterThan(0);
+    expect(screen.getByText("Top users by spend")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Spend by application" })).getByRole("link", { name: /support-assistant/ }).getAttribute("href")).toBe("/apps/support-assistant");
     expect(screen.queryByText(/undefined|NaN/)).toBeNull();
   });
 
-  it("pages through the requests instead of growing the table", () => {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <Overview />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    fireEvent.mouseDown(screen.getByRole("tab", { name: /Requests/ }));
-    expect(screen.getByText(/^page 1/)).toBeTruthy();
-    fireEvent.click(screen.getByText("Next →"));
-    expect(requestPages.at(-1)).toBe("page-2");
-    expect(screen.getByText(/^page 2/)).toBeTruthy();
-    fireEvent.click(screen.getByText("← Previous"));
-    expect(requestPages.at(-1)).toBeUndefined();
+  it("fits one screen: no list of requests or conversations to page through", () => {
+    show();
+    expect(screen.queryByRole("tab", { name: /Requests/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /Conversations/ })).toBeNull();
+    expect(screen.queryByText("Next →")).toBeNull();
+    expect(requestPages.every((c) => c === undefined)).toBe(true);
   });
 
-  it("groups the operations panels in one card, one tab at a time", () => {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <Overview />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    const ops = screen.getByRole("tablist", { name: "Operations" });
-    const names = Array.from(ops.querySelectorAll('[role="tab"]')).map((t) => t.textContent?.replace(/[0-9%]+|off|blocking/g, "").trim());
-    expect(names).toEqual(["Live", "Anomalies", "Spend cap", "Health"]);
-    expect(screen.getAllByRole("tabpanel").length).toBe(2);
+  it("lists what needs attention: a blocked key first, then the open failures, never the resolved ones", () => {
+    show();
+    const panel = screen.getByRole("region", { name: "Needs attention" });
+    const items = within(panel).getAllByRole("listitem").map((li) => li.textContent);
+    expect(items[0]).toContain("1 provider key is blocked");
+    expect(items[1]).toContain("crm.lookup failed 7 times");
+    expect(items[1]).toContain("timeout");
+    expect(items.join(" ")).not.toContain("claude");
+    expect(within(panel).getAllByRole("link", { name: /crm.lookup/ })[0].getAttribute("href")).toBe("/traces?view=failures");
+  });
+
+  it("opens the health sheet from the attention card, naming the blocked key", () => {
+    show();
+    const panel = screen.getByRole("region", { name: "Needs attention" });
+    fireEvent.click(within(panel).getByRole("button", { name: /provider key is blocked/ }));
+    const sheet = screen.getByRole("dialog");
+    expect(within(sheet).getByText("anthropic · main")).toBeTruthy();
+    expect(within(sheet).getByText("blocked 12 s")).toBeTruthy();
+    expect(within(sheet).getByText("3 rate limits in a row")).toBeTruthy();
+  });
+
+  it("keeps the spend cap and the anomalies one click away", () => {
+    show();
+    const panel = screen.getByRole("region", { name: "Needs attention" });
+    fireEvent.click(within(panel).getByRole("button", { name: /Spend cap/ }));
+    expect(within(screen.getByRole("dialog")).getByText(/A ceiling on what the whole gateway spends/)).toBeTruthy();
   });
 
   it("shows who is working right now, each conversation opening its session", () => {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <Overview />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    const ops = screen.getByRole("tablist", { name: "Operations" });
-    expect(within(ops).getByRole("tab", { name: /Live/ }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByText("calls in progress")).toBeTruthy();
-    const row = screen.getAllByRole("link", { name: /fred@agency.test/ }).find((a) => a.getAttribute("href") === "/sessions/conv-42")!;
-    expect(row).toBeTruthy();
-    expect(within(row).getByText("3 agents")).toBeTruthy();
+    show();
+    const live = screen.getByRole("region", { name: "Live" });
+    expect(within(live).getByRole("group", { name: "running" })).toHaveTextContent("2");
+    const row = within(live).getByRole("link", { name: /fred@agency.test/ });
+    expect(row.getAttribute("href")).toBe("/sessions/conv-42");
     expect(within(row).getByText("$0.2100")).toBeTruthy();
   });
 
-  it("turns health red when a provider key is blocked, and names the key", () => {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <Overview />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    const health = screen.getByRole("tab", { name: /Health/ });
-    expect(within(health).getByLabelText("degraded")).toBeTruthy();
-    fireEvent.mouseDown(health);
-    expect(screen.getByText("anthropic · main")).toBeTruthy();
-    expect(screen.getByText("blocked 12 s")).toBeTruthy();
-    expect(screen.getByText("3 rate limits in a row")).toBeTruthy();
+  it("puts eight figures on one line, the failed calls, the latency and the tool calls among them", () => {
+    show();
+    const card = (label: string) => screen.getByRole("group", { name: label });
+    expect(["Spend", "Requests", "Failed calls", "Avg latency", "Tokens", "From cache", "Active users", "Tool calls"].every((l) => card(l))).toBe(true);
+    expect(card("Failed calls")).toHaveTextContent("2");
+    expect(card("Failed calls")).toHaveTextContent("5.0% of calls");
+    expect(card("Avg latency")).toHaveTextContent("1.5 s");
+    expect(card("Tool calls")).toHaveTextContent("12");
+    expect(card("Tool calls")).toHaveTextContent("3 failed (25.0%)");
+  });
+
+  it("never shows 0 tool calls when no app sends traces: it says how they would come", () => {
+    const saved = traced.tools;
+    traced.tools = [];
+    show();
+    const tools = screen.getByRole("group", { name: "Tool calls" });
+    expect(tools).toHaveTextContent("—");
+    expect(tools).toHaveTextContent(/no traces yet/);
+    traced.tools = saved;
   });
 });
-

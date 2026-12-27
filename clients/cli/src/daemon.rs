@@ -1,0 +1,909 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+
+use crate::config::{
+    config_dir, discover_local_dev_project_key, is_loopback_url, local_http_json, strip_v1_suffix,
+    tcp_reachable,
+};
+use crate::crypto::mcp_oauth_cookie_name;
+
+/// Checks if a CLI argument points to a local `app.yaml` / `.yml` file or a directory containing `app.yaml`.
+pub fn resolve_app_yaml_target(candidate: &Path) -> Option<(PathBuf, PathBuf)> {
+    if candidate.is_file() {
+        let name = candidate.file_name()?.to_str()?;
+        if name.ends_with(".yaml") || name.ends_with(".yml") {
+            let abs = std::fs::canonicalize(candidate).ok()?;
+            let dir = abs.parent()?.to_path_buf();
+            return Some((dir, abs));
+        }
+    } else if candidate.is_dir() {
+        for fname in ["app.yaml", "app.yml"] {
+            let yaml = candidate.join(fname);
+            if yaml.is_file() {
+                let abs_yaml = std::fs::canonicalize(&yaml).ok()?;
+                let abs_dir = abs_yaml.parent()?.to_path_buf();
+                return Some((abs_dir, abs_yaml));
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `app.app_id` (and `app.name`) from an `app.yaml` file without pulling a heavy YAML crate.
+pub fn parse_app_id_from_yaml(yaml_path: &Path) -> Option<(String, Option<String>)> {
+    let raw = std::fs::read_to_string(yaml_path).ok()?;
+    let mut in_app_block = false;
+    let mut app_id: Option<String> = None;
+    let mut app_name: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.chars().take_while(|c| *c == ' ').count();
+        if indent == 0 {
+            in_app_block = trimmed == "app:" || trimmed.starts_with("app:");
+            continue;
+        }
+        if in_app_block {
+            if let Some(rest) = trimmed
+                .strip_prefix("app_id:")
+                .or_else(|| trimmed.strip_prefix("id:"))
+            {
+                let clean = unquote_yaml_scalar(rest);
+                if !clean.is_empty() {
+                    app_id = Some(clean);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("name:") {
+                let clean = unquote_yaml_scalar(rest);
+                if !clean.is_empty() {
+                    app_name = Some(clean);
+                }
+            }
+        }
+    }
+    app_id.map(|id| (id, app_name))
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let without_comment = match raw.find(" #") {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    };
+    without_comment
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string()
+}
+
+/// Locates an installed `tided` binary on the machine.
+pub fn find_tided_binary(workdir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TIDED_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(workdir.join(".tide-bin").join("tided"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("tided"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join(".local").join("tide").join("current").join("tided"));
+        candidates.push(h.join(".local").join("bin").join("tided"));
+        candidates.push(h.join(".tide").join("bin").join("tided"));
+        candidates.push(
+            h.join("sandbox")
+                .join("tidecode")
+                .join(".tide-bin")
+                .join("tided"),
+        );
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/tided"));
+    candidates.push(PathBuf::from("/usr/bin/tided"));
+
+    if let Ok(path_env) = std::env::var("PATH") {
+        for entry in std::env::split_paths(&path_env) {
+            candidates.push(entry.join("tided"));
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn managed_daemon_dir() -> PathBuf {
+    config_dir().join("daemon")
+}
+
+pub fn managed_daemon_log_path() -> PathBuf {
+    managed_daemon_dir().join("tided.log")
+}
+
+pub fn managed_daemon_pid_path() -> PathBuf {
+    managed_daemon_dir().join("tided.pid")
+}
+
+pub fn managed_project_key_path() -> PathBuf {
+    config_dir().join("dev-project-key")
+}
+
+/// Ensures a local `tided` daemon is reachable on `base_url` (when `base_url` is loopback).
+/// If not running yet, generates a clean local `runtime.yaml` + project key and starts `tided` in background.
+pub fn ensure_local_daemon(base_url: &str, workdir: &Path) -> Result<Option<String>, String> {
+    if !is_loopback_url(base_url) {
+        return Ok(None);
+    }
+    if tcp_reachable(base_url) {
+        return Ok(discover_local_dev_project_key(workdir));
+    }
+    Err(format!(
+        "TideRT is not running at {}. Start it with `tide dev` in another terminal, finish its setup in the browser (a provider and a model), then run this again.",
+        strip_v1_suffix(base_url)
+    ))
+}
+
+/// Ensures the managed local daemon's `sk_...` project secret key grants `/v1` access
+/// to `"tidecode"`, all apps installed on the local daemon, and any newly installed `extra_apps`.
+pub fn refresh_managed_project_key(
+    workdir: &Path,
+    extra_apps: &[&str],
+    force_new: bool,
+) -> Result<String, String> {
+    let daemon_dir = managed_daemon_dir();
+    let cfg_path = daemon_dir.join("runtime.yaml");
+    if !cfg_path.is_file() {
+        return discover_local_dev_project_key(workdir)
+            .ok_or_else(|| "Managed runtime.yaml not found".to_string());
+    }
+    let Some(tided_bin) = find_tided_binary(workdir) else {
+        return Err("`tided` binary not found".into());
+    };
+
+    let mut app_ids: Vec<String> = vec!["tide-build".to_string()];
+    if let Ok(rd) = std::fs::read_dir(daemon_dir.join("apps")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some((parsed_id, _)) = parse_app_id_from_yaml(&p.join("app.yaml")) {
+                    if !app_ids.contains(&parsed_id) {
+                        app_ids.push(parsed_id);
+                    }
+                } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let s = name.trim().to_string();
+                    if !s.is_empty() && !app_ids.contains(&s) {
+                        app_ids.push(s);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(raw_apps) = local_http_json("127.0.0.1:18920", "GET", "/api/apps", "", "") {
+        if let Ok(live_apps) = serde_json::from_str::<Value>(&raw_apps) {
+            if let Some(arr) = live_apps.get("apps").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(id) = item.get("app_id").and_then(Value::as_str) {
+                        let clean = id.trim().to_string();
+                        if !clean.is_empty() && !app_ids.contains(&clean) {
+                            app_ids.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for extra in extra_apps {
+        let s = extra.trim();
+        if !s.is_empty() && s != "*" && !app_ids.contains(&s.to_string()) {
+            app_ids.push(s.to_string());
+        }
+    }
+    app_ids.sort();
+
+    let key_path = managed_project_key_path();
+    let stamp_path = daemon_dir.join("key-apps.txt");
+    let desired_stamp = app_ids.join(",");
+
+    if !force_new {
+        if let (Ok(existing_key), Ok(existing_stamp)) = (
+            std::fs::read_to_string(&key_path),
+            std::fs::read_to_string(&stamp_path),
+        ) {
+            let clean_key = existing_key.trim();
+            if !clean_key.is_empty()
+                && !clean_key.starts_with("dk_local_")
+                && existing_stamp.trim() == desired_stamp
+            {
+                return Ok(clean_key.to_string());
+            }
+        }
+    }
+
+    let mut args: Vec<String> = vec![
+        "-config".into(),
+        cfg_path.to_string_lossy().to_string(),
+        "key".into(),
+        "create".into(),
+    ];
+    for id in &app_ids {
+        args.push("--agent".into());
+        args.push(id.clone());
+    }
+    args.push("--name".into());
+    args.push("tidecode-local".into());
+
+    let out = Command::new(&tided_bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed running tided key create: {e}"))?;
+    let created = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if created.is_empty() {
+        return Err(format!(
+            "Failed provisioning local project key: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if let Some(parent) = key_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&key_path, format!("{created}\n"));
+    let _ = std::fs::write(&stamp_path, format!("{desired_stamp}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(created)
+}
+
+pub fn stop_managed_daemon() -> Result<bool, String> {
+    let pid_path = managed_daemon_pid_path();
+    let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+        return Ok(false);
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        let _ = std::fs::remove_file(&pid_path);
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        wait_for_pid_exit(pid, "http://127.0.0.1:18920", Duration::from_secs(6));
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status();
+    }
+    let _ = std::fs::remove_file(&pid_path);
+    Ok(true)
+}
+
+fn wait_for_pid_exit(pid: u32, base_url: &str, timeout: Duration) {
+    let wait_until = Instant::now() + timeout;
+    while Instant::now() < wait_until {
+        let proc_alive = if cfg!(target_os = "linux") {
+            Path::new(&format!("/proc/{pid}")).exists()
+        } else {
+            tcp_reachable(base_url)
+        };
+        if !proc_alive && !tcp_reachable(base_url) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+/// Computes the latest modification time across `app.yaml` and sibling `skills/` or `prompts/` files
+/// so `tidecode dev ./my-app` hot-reloads changes automatically.
+pub fn compute_app_tree_mtime(source: &Path) -> Option<SystemTime> {
+    let dir = if source.is_file() {
+        source.parent()?
+    } else {
+        source
+    };
+    let mut newest: Option<SystemTime> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut scanned = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() && scanned < 200 {
+                    stack.push(p);
+                } else if meta.is_file() {
+                    scanned += 1;
+                    if let Ok(m) = meta.modified() {
+                        newest = Some(newest.map_or(m, |prev| prev.max(m)));
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
+/// Opens a URL in the user's system browser without blocking the terminal UI.
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    #[cfg(target_os = "windows")]
+    let res = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    res.map(|_| ())
+        .map_err(|e| format!("Failed opening system browser: {e}"))
+}
+
+/// Queries local GitHub CLI (`gh auth token`) if the developer is already signed into `gh`.
+pub fn read_local_gh_cli_token() -> Option<String> {
+    let out = Command::new("gh")
+        .args(["auth", "token"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok)
+    }
+}
+
+/// Returns the signed-in GitHub handle (`@login`) if `gh` CLI is authenticated locally.
+pub fn read_local_gh_cli_login() -> Option<String> {
+    read_local_gh_cli_token()?;
+    let out = Command::new("gh")
+        .args(["api", "user", "-q", ".login"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return Some("gh".to_string());
+    }
+    let login = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if login.is_empty() {
+        Some("gh".to_string())
+    } else {
+        Some(login)
+    }
+}
+
+/// Launches browser OAuth while preserving the exact `Set-Cookie: tide_mcp_oauth...` header
+/// returned by `tided` on `127.0.0.1` so `tided`'s `/api/mcp/oauth/callback` completes seamlessly.
+pub fn launch_set_cookie_seeded_oauth(
+    auth_url: &str,
+    raw_set_cookie: Option<&str>,
+    fallback_state: Option<&str>,
+) -> Result<(), String> {
+    if let Some(cookie_hdr) = raw_set_cookie.map(str::trim).filter(|s| !s.is_empty()) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Failed binding loopback OAuth launcher: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed reading loopback port: {e}"))?
+            .port();
+        let target_url = auth_url.to_string();
+        let cookie_line = cookie_hdr.to_string();
+
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(45);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+                        let mut req_buf = [0u8; 2048];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let head = String::from_utf8_lossy(&req_buf[..n]);
+                        if head.starts_with("GET /oauth-start ") {
+                            let body = "Redirecting to OAuth provider...";
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nSet-Cookie: {cookie_line}\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            break;
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        return open_url_in_browser(&format!("http://127.0.0.1:{port}/oauth-start"));
+    }
+
+    if let Some(st) = fallback_state.filter(|s| !s.is_empty()) {
+        return launch_cookie_seeded_mcp_oauth(auth_url, st);
+    }
+
+    open_url_in_browser(auth_url)
+}
+
+/// Spawns a 1-shot loopback HTTP server on `127.0.0.1:0` that seeds the TideRT `#464`
+/// `tide_mcp_oauth_<sha256_8>` cookie on `127.0.0.1` and immediately `302` redirects the browser
+/// to the upstream OAuth `auth_url`.
+pub fn launch_cookie_seeded_mcp_oauth(auth_url: &str, state: &str) -> Result<(), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed binding loopback OAuth launcher: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading loopback port: {e}"))?
+        .port();
+    let cookie_name = mcp_oauth_cookie_name(state);
+    let target_url = auth_url.to_string();
+    let state_val = state.to_string();
+
+    std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(false);
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let body = "Redirecting to OAuth provider...";
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nSet-Cookie: {cookie_name}={state_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    open_url_in_browser(&format!("http://127.0.0.1:{port}/start"))
+}
+
+/// Runs a complete `/v1/agents/{agent}/connectors/{connector}/connect` -> browser redirect ->
+/// loopback callback (`?code=...&state=...`) -> returns `(state, code)` for `POST .../complete`.
+pub fn bind_loopback_oauth_callback_listener() -> Result<(String, TcpListener), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Cannot bind loopback OAuth callback: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Cannot read loopback port: {e}"))?
+        .port();
+    let return_url = format!("http://127.0.0.1:{port}/callback");
+    Ok((return_url, listener))
+}
+
+pub fn wait_for_oauth_callback(
+    listener: TcpListener,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed configuring OAuth listener: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let path_q = first_line.split_whitespace().nth(1).unwrap_or("");
+                if !path_q.starts_with("/callback") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let query = path_q.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let mut code = String::new();
+                let mut state = String::new();
+                let mut err = String::new();
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        let decoded = percent_decode(v);
+                        match k {
+                            "code" => code = decoded,
+                            "state" => state = decoded,
+                            "error" | "error_description" if err.is_empty() => err = decoded,
+                            _ => {}
+                        }
+                    }
+                }
+                let html = if !code.is_empty() {
+                    "<html><body style=\"font-family:system-ui;background:#0b0f17;color:#e5e7eb;padding:40px;text-align:center\"><h2>Connected</h2><p>You can close this tab and return to your terminal.</p></body></html>"
+                } else {
+                    "<html><body style=\"font-family:system-ui;background:#0b0f17;color:#f87171;padding:40px;text-align:center\"><h2>Authorization failed</h2><p>Return to your terminal for details.</p></body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+
+                if !err.is_empty() {
+                    return Err(format!("OAuth error: {err}"));
+                }
+                if code.is_empty() {
+                    return Err("OAuth callback did not contain an authorization code".into());
+                }
+                return Ok((state, code));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for browser authorization (180s)".into());
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(format!("OAuth callback accept error: {e}")),
+        }
+    }
+}
+
+/// Scaffolds a clean, ready-to-run TideRT `app.yaml` in `target_dir`.
+pub fn scaffold_app_yaml(
+    target_dir: &Path,
+    app_id: &str,
+    template: &str,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Cannot create {}: {e}", target_dir.display()))?;
+    let yaml_path = target_dir.join("app.yaml");
+    if yaml_path.exists() {
+        return Err(format!("{} already exists", yaml_path.display()));
+    }
+
+    let title: String = app_id
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                None => String::new(),
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let display_name = if title.is_empty() { "My Agent" } else { &title };
+
+    let content = match template {
+        "coding" => format!(
+            r#"schema_version: 1
+
+app:
+  app_id: {app_id}
+  name: "{display_name}"
+  version: "0.1.0"
+  category: coding
+  description: "Autonomous coding agent built on TideRT /v1."
+  attachments: [document, image]
+
+ui:
+  greeting: "What are we building today?"
+  features:
+    attachments: true
+    slash_commands: true
+    skills: true
+    tasks_panel: true
+    tools_panel: true
+    show_work: true
+  workspace:
+    default_open: true
+  quick_prompts:
+    - label: "Map architecture"
+      message: "Explore this repository and summarize its main entry points and modules."
+    - label: "Run tests"
+      message: "Detect and run the test suite, then report any failing checks."
+
+runtime:
+  mode: conversation
+  entry_agent: main
+  workdir_mode: auto
+  default_mode: build
+  agent_can_switch_mode: true
+  modes:
+    plan:
+      label: "Plan"
+      description: "Read-only architecture exploration and structured blueprint"
+      accent: "cyan"
+      tool_grants:
+        - module: filesystem
+          tools: [read, glob, grep]
+        - module: vcs
+          tools: [git_status, git]
+        - module: context_builder
+    build:
+      label: "Build"
+      description: "Full code editing, shell execution, and verification"
+      accent: "primary"
+    review:
+      label: "Review"
+      description: "Diff audit and test execution without modifying source files"
+      accent: "orange"
+      tool_grants:
+        - module: filesystem
+          tools: [read, glob, grep]
+        - module: bash
+          tools: [run]
+        - module: vcs
+          tools: [git_status, git]
+        - module: context_builder
+
+agents:
+  - id: main
+    role: coordinator
+    brain:
+      provider: openai
+      backend: openai_compat
+      model: "{{{{env.TIDE_LLM_MODEL}}}}"
+      config:
+        api_key: "{{{{env.TIDE_LLM_API_KEY}}}}"
+        base_url: "{{{{env.TIDE_LLM_BASE_URL}}}}"
+    modules:
+      - filesystem
+      - bash
+      - vcs
+      - lsp
+      - web
+      - mcp
+      - memory
+      - context_builder
+    system_prompt: |
+      You are {display_name}, a precise software engineering agent.
+      Inspect files before editing, keep changes minimal and well-tested, and verify your work.
+
+tools:
+  modules:
+    filesystem: {{}}
+    bash: {{}}
+    vcs: {{}}
+    lsp: {{}}
+    web: {{}}
+    memory: {{}}
+    mcp:
+      editable: true
+  capabilities:
+    default_policy: auto
+    approval_on_message: answer
+    grant:
+      - module: filesystem
+      - module: bash
+      - module: vcs
+      - module: lsp
+      - module: web
+      - module: mcp
+      - module: memory
+      - module: context_builder
+"#
+        ),
+        "rag" | "knowledge" | "research" => format!(
+            r#"schema_version: 1
+
+app:
+  app_id: {app_id}
+  name: "{display_name}"
+  version: "0.1.0"
+  category: research
+  description: "Document Q&A and research assistant powered by TideRT Knowledge Bases."
+  attachments: [document, image]
+
+ui:
+  greeting: "Ask a question across your indexed documents or upload a file."
+  features:
+    attachments: true
+    show_work: true
+  quick_prompts:
+    - label: "Summarize key topics"
+      message: "Search the knowledge base and summarize the main topics covered."
+    - label: "Find action items"
+      message: "List concrete requirements, deadlines, or action items from the documents."
+
+runtime:
+  mode: conversation
+  entry_agent: main
+  workdir_mode: none
+
+agents:
+  - id: main
+    role: assistant
+    brain:
+      provider: openai
+      backend: openai_compat
+      model: "{{{{env.TIDE_LLM_MODEL}}}}"
+      config:
+        api_key: "{{{{env.TIDE_LLM_API_KEY}}}}"
+        base_url: "{{{{env.TIDE_LLM_BASE_URL}}}}"
+    modules:
+      - web
+      - memory
+      - context_builder
+    system_prompt: |
+      You are {display_name}. Ground every answer in retrieved documents and cite sources clearly.
+
+tools:
+  modules:
+    web: {{}}
+    memory: {{}}
+  capabilities:
+    default_policy: auto
+    approval_on_message: answer
+    grant:
+      - module: web
+      - module: memory
+      - module: context_builder
+"#
+        ),
+        _ => format!(
+            r#"schema_version: 1
+
+app:
+  app_id: {app_id}
+  name: "{display_name}"
+  version: "0.1.0"
+  category: assistant
+  description: "Conversational TideRT /v1 application."
+  attachments: [document, image]
+
+ui:
+  greeting: "How can I help you today?"
+  features:
+    attachments: true
+    slash_commands: true
+    show_work: false
+  quick_prompts:
+    - label: "Get started"
+      message: "Explain what you can help me accomplish."
+    - label: "Draft a workflow"
+      message: "Ask me 3 clarifying questions and propose a structured action plan."
+
+runtime:
+  mode: conversation
+  entry_agent: main
+  workdir_mode: none
+
+agents:
+  - id: main
+    role: assistant
+    brain:
+      provider: openai
+      backend: openai_compat
+      model: "{{{{env.TIDE_LLM_MODEL}}}}"
+      config:
+        api_key: "{{{{env.TIDE_LLM_API_KEY}}}}"
+        base_url: "{{{{env.TIDE_LLM_BASE_URL}}}}"
+    modules:
+      - web
+      - mcp
+      - memory
+      - context_builder
+    system_prompt: |
+      You are {display_name}, a helpful, concise assistant. Use structured questions via ask_user whenever requirements need clarification.
+
+tools:
+  modules:
+    web: {{}}
+    memory: {{}}
+    mcp:
+      editable: true
+  capabilities:
+    default_policy: auto
+    approval_on_message: answer
+    grant:
+      - module: web
+      - module: mcp
+      - module: memory
+      - module: context_builder
+"#
+        ),
+    };
+
+    std::fs::write(&yaml_path, content)
+        .map_err(|e| format!("Failed writing {}: {e}", yaml_path.display()))?;
+    Ok(yaml_path)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_app_id_and_name_from_app_yaml() {
+        let tmp = std::env::temp_dir().join(format!("tide-yaml-test-{}.yaml", std::process::id()));
+        std::fs::write(
+            &tmp,
+            "schema_version: 1\napp:\n  app_id: support-bot\n  name: \"Customer Support\"\nruntime:\n  mode: conversation\n",
+        )
+        .expect("write");
+        let parsed = parse_app_id_from_yaml(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            parsed,
+            Some((
+                "support-bot".to_string(),
+                Some("Customer Support".to_string())
+            ))
+        );
+    }
+}

@@ -103,10 +103,19 @@ Write-Host "✓ Binaries copied to $BinDir" -ForegroundColor Green
 # ── Add BinDir to User PATH if needed ──
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $binInPath = ($userPath -split ";") | Where-Object { $_ -eq $BinDir }
-if (-not $binInPath) {
+if ($env:TIDE_NO_MODIFY_PATH) {
+    if (-not $binInPath) {
+        Write-Host "⚠ $BinDir is not in your PATH (TIDE_NO_MODIFY_PATH is set)" -ForegroundColor Yellow
+    }
+} elseif (-not $binInPath) {
     $newPath = if ($userPath) { "$userPath;$BinDir" } else { $BinDir }
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    Write-Host "✓ Added $BinDir to PATH (restart your terminal)" -ForegroundColor Green
+    Write-Host "✓ Added $BinDir to your PATH" -ForegroundColor Green
+}
+$inThisTerminal = ($env:Path -split ";") | Where-Object { $_ -eq $BinDir }
+if (-not $env:TIDE_NO_MODIFY_PATH -and -not $inThisTerminal) {
+    $env:Path = "$env:Path;$BinDir"
+    $inThisTerminal = $true
 }
 
 # ── Config ──
@@ -137,17 +146,18 @@ if ($env:TIDE_SKIP_SERVICE -eq "1") {
 }
 
 # ── Done ──
+$tideExe = Join-Path $BinDir "tide.exe"
 Write-Host ""
-Write-Host "✓ TideRT $VersionTag is ready!" -ForegroundColor Green
+Write-Host "✓ TideRT $VersionTag is ready" -ForegroundColor Green
 Write-Host ""
-Write-Host "  Commands:"
-Write-Host "    tide chat          Launch the TUI"
-Write-Host "    tide list          List installed apps"
-Write-Host "    tide upgrade       Check for updates"
-Write-Host "    tided status       Daemon status"
+if ($inThisTerminal) {
+    Write-Host "  Start it:   tide dev"
+} else {
+    Write-Host "  Start it:   & `"$tideExe`" dev"
+}
 Write-Host ""
-Write-Host "  Next steps:"
-Write-Host "    1. Edit config: $ConfigFile"
-Write-Host "    2. Start daemon: tided -config $ConfigFile run"
-Write-Host "    3. Open TUI:     tide chat"
+Write-Host "  It starts the runtime, the gateway and the dashboard on this machine and"
+Write-Host "  opens the dashboard on its setup page. Ctrl+C stops everything."
+Write-Host ""
+Write-Host "  Guide:      https://tidert.dev/docs/install"
 Write-Host ""

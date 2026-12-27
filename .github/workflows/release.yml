@@ -16,6 +16,9 @@ on:
       - runtime/Dockerfile
       - gateway/Dockerfile
       - dashboard/Dockerfile
+      - clients/cli/**
+      - docs/**
+      - docs-web/content/docs/api/reference/**
       - deploy/quickstart/**
 
 permissions:
@@ -70,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event.inputs.tag || github.event.pull_request.head.sha || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -106,7 +109,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event.inputs.tag || github.event.pull_request.head.sha || github.ref }}
 
       - uses: actions/setup-go@v5
         with:
@@ -114,7 +117,12 @@ jobs:
           cache-dependency-path: |
             runtime/go.sum
             gateway/go.sum
-            clients/cli/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "clients/cli -> target"
 
       - uses: actions/download-artifact@v4
         with:
@@ -161,26 +169,51 @@ jobs:
             # ONNX Runtime beside the worker, which loads it from its own folder.
             runtime/scripts/fetch-onnxruntime.sh "${GOOS}" "${GOARCH}" "${out}"
           fi
-          CGO_ENABLED=1 go build -C gateway -trimpath -ldflags "-s -w" -o "${out}/tide-gateway${EXT}" ./cmd/gateway
-          CGO_ENABLED=0 go build -C clients/cli -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "${out}/tide${EXT}" ./cmd/tide
+          CGO_ENABLED=1 go build -C gateway -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "${out}/tide-gateway${EXT}" ./cmd/gateway
+          case "${GOOS}/${GOARCH}" in
+            linux/amd64)   rust_target="x86_64-unknown-linux-gnu" ;;
+            linux/arm64)   rust_target="aarch64-unknown-linux-gnu" ;;
+            darwin/arm64)  rust_target="aarch64-apple-darwin" ;;
+            darwin/amd64)  rust_target="x86_64-apple-darwin" ;;
+            windows/amd64) rust_target="x86_64-pc-windows-gnu" ;;
+            *) echo "::error::unsupported Rust target for ${GOOS}/${GOARCH}"; exit 1 ;;
+          esac
+          rustup target add "${rust_target}"
+          env \
+            CC=cc \
+            CXX=c++ \
+            HOST_CC=cc \
+            HOST_CXX=c++ \
+            TIDE_VERSION="${VERSION}" \
+            CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+            CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+            cargo build --manifest-path clients/cli/Cargo.toml --release --locked --target "${rust_target}"
+          cp "clients/cli/target/${rust_target}/release/tide${EXT}" "${out}/tide${EXT}"
           cp runtime/config.example.yaml LICENSE LICENSE_EE.md LICENSING.md NOTICE "${out}/"
           targets=(runtime/cmd/tided:.:treesitter runtime:./cmd/tide-worker:treesitter runtime:./cmd/tide-worker-llm:treesitter
-            runtime:./cmd/tide-background:treesitter gateway:./cmd/gateway clients/cli:./cmd/tide)
+            runtime:./cmd/tide-background:treesitter gateway:./cmd/gateway)
           if [[ "${GOOS}" == "linux" ]]; then targets+=(runtime:./cmd/tide-worker-embeddings:treesitter,onnx); fi
-          CGO_ENABLED=1 bash gateway/scripts/third-party-licenses.sh "${out}/THIRD_PARTY_LICENSES.txt" "${targets[@]}"
+          CGO_ENABLED=1 CARGO_MANIFEST=clients/cli/Cargo.toml bash gateway/scripts/third-party-licenses.sh "${out}/THIRD_PARTY_LICENSES.txt" "${targets[@]}"
 
       - name: Smoke test
         if: matrix.os != 'windows' && !matrix.cross_cc
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
           ./bin/tide version
+          within20() { perl -e 'alarm 20; exec @ARGV or exit 127' "$@"; }
+          expect() { local want=$1; shift; local said; said=$("$@" 2>&1 </dev/null || true); grep -qF -- "$want" <<<"$said" || { echo "::error::$* said: $said"; exit 1; }; }
+          expect "tide ${VERSION} " within20 ./bin/tide version
+          expect "${VERSION}" within20 ./bin/tide --version
+          expect "tide-gateway ${VERSION} " within20 ./bin/tide-gateway --version
           grep -aq '/dashboard/assets/index-' ./bin/tide-gateway
           for b in tided tide-gateway tide-worker tide-worker-llm; do
             ./bin/$b -h >/dev/null 2>&1 || test $? -le 2
           done
-          within20() { perl -e 'alarm 20; exec @ARGV or exit 127' "$@"; }
-          expect() { local want=$1; shift; local said; said=$("$@" 2>&1 </dev/null || true); grep -qF -- "$want" <<<"$said" || { echo "::error::$* said: $said"; exit 1; }; }
           expect 'worker-llm: bad handshake' within20 ./bin/tide-worker-llm
           expect 'tide-worker: worker: handshake' within20 ./bin/tide-worker
           expect 'status|run)' within20 ./bin/tide-background bogus
@@ -218,7 +251,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event.inputs.tag || github.event.pull_request.head.sha || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           pattern: archive-*
@@ -235,6 +268,21 @@ jobs:
           set -euo pipefail
           (cd dist && shasum -a 256 *.tar.gz > "checksums-${TIDE_VERSION#v}.txt")
           bash runtime/scripts/install.sh
+          shells=(bash)
+          [[ "$RUNNER_OS" != macOS ]] || shells+=(zsh)
+          for sh in "${shells[@]}"; do
+            for _ in 1 2; do
+              env PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL="/bin/$sh" bash runtime/scripts/install.sh > "$RUNNER_TEMP/install-$sh.log"
+            done
+            grep "already in your PATH from" "$RUNNER_TEMP/install-$sh.log"
+            flags=-ic
+            [[ "$sh" != bash || "$RUNNER_OS" != macOS ]] || flags=-lic
+            found=$(env -i HOME="$HOME" TERM=xterm PATH=/usr/bin:/bin "/bin/$sh" $flags 'command -v tide' 2>/dev/null | tail -n1)
+            [[ "$found" == "$HOME/.local/bin/tide" ]] || { echo "a new $sh terminal does not find tide: '$found'"; exit 1; }
+          done
+          for f in "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.zshrc"; do
+            [[ ! -f "$f" ]] || [[ $(grep -c 'local/bin:$PATH' "$f") -le 1 ]] || { echo "$f has the PATH line twice"; exit 1; }
+          done
           export PATH="$HOME/.local/bin:$PATH"
           tide version
           test -f "$HOME/.tide/config.yaml"
@@ -261,6 +309,12 @@ jobs:
           Get-ChildItem dist -Filter *.tar.gz | ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" } | Set-Content "dist\checksums-$dir.txt"
           ./runtime/scripts/install.ps1
           $bin = Join-Path $env:LOCALAPPDATA "tide\bin"
+          if (-not (([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -contains $bin)) { throw "$bin is not in the user PATH" }
+          $found = (Get-Command tide -ErrorAction SilentlyContinue).Source
+          if ($found -ne (Join-Path $bin "tide.exe")) { throw "tide is not found in the terminal that installed it: '$found'" }
+          ./runtime/scripts/install.ps1 | Out-Null
+          $times = @(([Environment]::GetEnvironmentVariable("Path", "User") -split ";") | Where-Object { $_ -eq $bin }).Count
+          if ($times -ne 1) { throw "$bin is $times times in the user PATH" }
           & "$bin\tide.exe" version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $config = Join-Path $env:APPDATA "tide\config.yaml"
@@ -291,7 +345,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event.inputs.tag || github.event.pull_request.head.sha || github.ref }}
       - uses: docker/setup-buildx-action@v3
       - if: needs.version.outputs.publish == 'true'
         uses: docker/login-action@v3
@@ -304,6 +358,7 @@ jobs:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: linux/amd64
+          build-args: VERSION=${{ needs.version.outputs.tag }}
           push: ${{ needs.version.outputs.publish == 'true' }}
           tags: |
             ${{ env.IMAGE_PREFIX }}/${{ matrix.name }}:${{ needs.version.outputs.tag }}
@@ -325,7 +380,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+          ref: ${{ github.event.inputs.tag || github.event.pull_request.head.sha || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           pattern: archive-*
