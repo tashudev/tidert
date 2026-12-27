@@ -15,7 +15,6 @@ import Routing from "./pages/Routing";
 import Plans from "./pages/Plans";
 import Users from "./pages/Users";
 import UserDetail from "./pages/UserDetail";
-import Diagnostics from "./pages/Diagnostics";
 import Usage from "./pages/Usage";
 import SettingsPage from "./pages/Settings";
 import AppDetail from "./pages/AppDetail";
@@ -32,6 +31,8 @@ import ApiKeys from "./pages/ApiKeys";
 import Compare from "./pages/Compare";
 import Audit from "./pages/Audit";
 import NotFound from "./pages/NotFound.tsx";
+import Setup from "./pages/Setup";
+import { SetupGate } from "./components/admin/SetupGate";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -64,7 +65,8 @@ const App = () => (
           }}
         >
           <Routes>
-            <Route element={<AdminLayout />}>
+            <Route path="/setup" element={<Setup />} />
+            <Route element={<SetupGate><AdminLayout /></SetupGate>}>
               <Route path="/" element={<Overview />} />
               <Route path="/providers" element={<Providers />} />
               <Route path="/credentials" element={<Credentials />} />
@@ -75,7 +77,7 @@ const App = () => (
               <Route path="/users" element={<Users />} />
               <Route path="/users/:userId" element={<UserDetail />} />
               <Route path="/usage" element={<Usage />} />
-              <Route path="/diagnostics" element={<Diagnostics />} />
+              <Route path="/diagnostics" element={<Navigate to="/settings?tab=diagnostics" replace />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/apps" element={<AppsList />} />
               <Route path="/apps/:appId" element={<AppDetail />} />

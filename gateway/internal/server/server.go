@@ -18,6 +18,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
+	"github.com/tidert/tidert/gateway/internal/accounts"
 	"github.com/tidert/tidert/gateway/internal/audit"
 	"github.com/tidert/tidert/gateway/internal/auth"
 	"github.com/tidert/tidert/gateway/internal/categories"
@@ -42,31 +43,33 @@ import (
 )
 
 type Deps struct {
-	Client        *account.Client
-	Verifier      *auth.Verifier
-	LocalSignIn   *auth.LocalSignIn
-	Limiter       *ratelimit.Limiter
-	IPLimiter     *ratelimit.Limiter
-	Recorder      *usage.Recorder
-	Credentials   *credentials.Repo
-	Models        *models.Repo
-	DB            *db.Pool
-	Quota         *quota.Engine
-	Plans         *quota.Registry
-	CredCipher    *credentials.Cipher
-	OAuthStore    *oauthflow.Store
-	ResponseCache *responsecache.Cache
-	Health        *routehealth.Store
-	GlobalCost    *globalcost.Tracker
-	Categories    *categories.Store
-	Extensions    *extension.Set
-	Directory     *directory.Directory
-	Prices        *pricecatalog.Checker
-	Traces        *traces.Store
-	Alerts        *alerts.Engine
-	Datasets      *datasets.Store
-	Live          *live.Hub
-	Audit         *audit.Recorder
+	Client         *account.Client
+	Verifier       *auth.Verifier
+	LocalSignIn    *auth.LocalSignIn
+	Accounts       *accounts.Store
+	RequestRestart func()
+	Limiter        *ratelimit.Limiter
+	IPLimiter      *ratelimit.Limiter
+	Recorder       *usage.Recorder
+	Credentials    *credentials.Repo
+	Models         *models.Repo
+	DB             *db.Pool
+	Quota          *quota.Engine
+	Plans          *quota.Registry
+	CredCipher     *credentials.Cipher
+	OAuthStore     *oauthflow.Store
+	ResponseCache  *responsecache.Cache
+	Health         *routehealth.Store
+	GlobalCost     *globalcost.Tracker
+	Categories     *categories.Store
+	Extensions     *extension.Set
+	Directory      *directory.Directory
+	Prices         *pricecatalog.Checker
+	Traces         *traces.Store
+	Alerts         *alerts.Engine
+	Datasets       *datasets.Store
+	Live           *live.Hub
+	Audit          *audit.Recorder
 }
 
 type Server struct {
@@ -86,7 +89,7 @@ func New(cfg config.Config, deps Deps) *Server {
 	r.Use(mw.MaxBody(cfg.MaxRequestBytes))
 	r.Use(mw.Audit(deps.Audit, cfg.AuditPrefixes, cfg.TrustProxyHeaders))
 
-	r.Get("/healthz", routes.Healthz)
+	r.Get("/healthz", routes.HealthzOf(cfg.InstanceID))
 	if cfg.ServesDashboard() {
 		ui := dashboardui.Handler(dashboardui.Options{ConfigFile: cfg.DashboardConfigFile})
 		for _, path := range []string{dashboardui.Prefix, dashboardui.Prefix + "/*"} {
@@ -195,6 +198,8 @@ func New(cfg config.Config, deps Deps) *Server {
 		Credentials:  deps.Credentials,
 		Models:       deps.Models,
 		Client:       deps.Client,
+		Recorder:     deps.Recorder,
+		GlobalCost:   deps.GlobalCost,
 	}
 
 	oauthRoutes := &routes.OAuthHandler{
@@ -283,6 +288,23 @@ func New(cfg config.Config, deps Deps) *Server {
 			r.Get("/v1/models", publicOrAuthedModels)
 			r.Get("/v1/models/*", publicOrAuthedModels)
 		}
+	}
+
+	var setup *routes.SetupHandler
+	if deps.Accounts != nil && deps.Verifier != nil && !cfg.AuthDisabled {
+		driver := "postgres"
+		if deps.DB != nil && deps.DB.Dialect() == db.SQLite {
+			driver = "sqlite"
+		}
+		setup = &routes.SetupHandler{Accounts: deps.Accounts, RequireAdmin: adminRoutes.RequireAdmin, DatabaseDriver: driver, TrustProxyHeaders: cfg.TrustProxyHeaders, DatabaseFile: cfg.SetupDatabaseFile, RequestRestart: deps.RequestRestart}
+		r.Group(func(pr chi.Router) {
+			if deps.IPLimiter != nil {
+				pr.Use(mw.RateLimitByIPWithServiceProof(deps.IPLimiter, cfg.TrustProxyHeaders, cfg.ServiceSecret()))
+			}
+			pr.Get("/setup/status", setup.Status)
+			pr.Post("/auth/password/login", setup.Login)
+			pr.With(mw.RequireAuth(deps.Verifier, cfg.ServiceSecret())).Post("/auth/password/logout", setup.Logout)
+		})
 	}
 
 	if deps.LocalSignIn != nil && deps.Verifier != nil && !cfg.AuthDisabled {
@@ -462,6 +484,14 @@ func New(cfg config.Config, deps Deps) *Server {
 			// (the 30 s periodic refresh remains as the safety net).
 			pr.Use(mw.NotifyOnWrite(deps.DB))
 			pr.Get("/admin/providers", adminRoutes.ListProviders)
+			if setup != nil {
+				pr.Get("/admin/setup", setup.State)
+				pr.Post("/admin/setup/account", setup.CreateAccount)
+				pr.Post("/admin/setup/finish", setup.Finish)
+				pr.Post("/admin/setup/reopen", setup.Reopen)
+				pr.Post("/admin/setup/database", setup.ChooseDatabase)
+			}
+			pr.Get("/admin/providers/catalog", adminRoutes.ProviderCatalog)
 			pr.Get("/admin/credentials", adminRoutes.ListCredentials)
 			pr.Get("/admin/models", adminRoutes.ListModels)
 			pr.Get("/admin/quota/plans", adminRoutes.ListPlans)
@@ -623,12 +653,12 @@ func New(cfg config.Config, deps Deps) *Server {
 			pr.Post("/admin/diag/routes/{route_id}/test", diagRoutes.TestRoute)
 			pr.Post("/admin/diag/routes/{route_id}/probe", diagRoutes.ProbeRoute)
 			pr.Post("/admin/diag/quick-chat", diagRoutes.QuickChat)
-			pr.Post("/admin/diag/quick-transcribe", diagRoutes.QuickTranscribe)
 			pr.Post("/admin/diag/refresh-cache", diagRoutes.RefreshCache)
 			pricingRoutes := &routes.PricingHandler{AdminHandler: adminRoutes, Checker: deps.Prices}
 			pr.Get("/admin/pricing/check", pricingRoutes.Check)
 			pr.Get("/admin/pricing/alerts", pricingRoutes.Alerts)
 			pr.Post("/admin/pricing/import", pricingRoutes.Import)
+			pr.Post("/admin/providers/{slug}/models", pricingRoutes.AddProviderModels)
 			pr.Post("/admin/diag/providers/{slug}/preview-model", diagRoutes.PreviewProviderModel)
 
 			pr.Post("/admin/oauth/copilot/start", oauthRoutes.StartCopilot)

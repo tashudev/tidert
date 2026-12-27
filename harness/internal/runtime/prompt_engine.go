@@ -86,11 +86,15 @@ func (e *Engine) preparePrompt(ctx context.Context, in TurnInput, agent *schema.
 	m := l.measure(fixed, view)
 	if pi.guard && e.guardContextPressure(ctx, in, agent, snap, pi.pol, pi.keep, pi.pressure, m.total(), l.window(0)) {
 		view = e.storedRecalls(snap, e.viewMessages(*snap, brain, *pi.pressure))
-		m = l.measure(fixed, view)
+		m = l.measure(fixed, view).noLargerThan(m)
 	}
 
 	window := l.window(e.resolvedModelWindow(*snap, brain))
 	ceiling := l.ceiling(promptCeiling(window, brain))
+	if pi.guard && ceiling > 0 && m.total() > ceiling && e.guardContextPressure(ctx, in, agent, snap, pi.pol, pi.keep, pi.pressure, m.total(), l.window(0)) {
+		view = e.storedRecalls(snap, e.viewMessages(*snap, brain, *pi.pressure))
+		m = l.measure(fixed, view)
+	}
 	if ceiling > 0 && m.total() > ceiling {
 		fitCeiling := ceiling
 		if e.Recall != nil {

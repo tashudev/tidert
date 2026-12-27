@@ -45,6 +45,8 @@ The quickstart's `up.sh` generates the two keys at random;
 | `TIDE_GATEWAY_H2_MAX_CONCURRENT_STREAMS` | 4096 | Requests in flight on one HTTP/2 connection (the runtime sends many over one). |
 | `TIDE_GATEWAY_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
 | `TIDE_INSTANCE_ID` | host name | Name of this instance in the admin API, to tell instances apart. |
+| `TIDE_GATEWAY_INSTANCE_ID` | unset | Given back by `/healthz` as `instance`, so a program that started this gateway can check that the one answering on its port is its own. `tide dev` draws one at random. |
+| `TIDE_GATEWAY_SETUP_DATABASE_FILE` | unset | Set by `tide dev` alone: the file where the [setup](./access.md#the-first-launch-setup) saves the database it picks, after which the gateway exits with code 3 for `tide dev` to start it again. Unset, the setup cannot change the database. |
 
 ## Behind a reverse proxy
 
@@ -67,10 +69,10 @@ The quickstart's `up.sh` generates the two keys at random;
 
 | Variable | Default | |
 | --- | --- | --- |
-| `TIDE_GATEWAY_TRACES` | off | `true` records every call as a trace. |
-| `TIDE_GATEWAY_TRACES_CONTENT` | off | `true` also records the messages and tool inputs and outputs. |
+| `TIDE_GATEWAY_TRACES` | on | Records every call as a trace. `off`, `0` or `false` turns it off. Off by default up to v0.6.3. |
+| `TIDE_GATEWAY_TRACES_CONTENT` | off | `true` also records the messages and tool inputs and outputs. `tide dev` turns it on, on your own machine. |
 | `TIDE_GATEWAY_TRACES_RETENTION_DAYS` | 7 | How long traces are kept. |
-| `TIDE_GATEWAY_API_KEYS_ENABLED` | off | `1` turns on gateway API keys (`sk-tide-…`). |
+| `TIDE_GATEWAY_API_KEYS_ENABLED` | on | Gateway API keys (`sk-tide-…`). `off`, `0` or `false` turns them off. Off by default up to v0.6.3. |
 | `TIDE_GATEWAY_MODELS_PUBLIC` | off | `1` or `true` serves `GET /v1/models` without a key. |
 | `TIDE_GATEWAY_DASHBOARD_URL` | | The dashboard's address, for links in alerts. |
 | `TIDE_GATEWAY_ALERTS_INTERVAL_S` | 60 | How often alert rules are checked. |
@@ -81,7 +83,7 @@ The quickstart's `up.sh` generates the two keys at random;
 
 ## Traces: sizing
 
-With `TIDE_GATEWAY_TRACES=true`, traces are written in the background.
+Traces are written in the background, so they add no time to a call.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -110,7 +112,7 @@ those that drifted.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `TIDE_GATEWAY_PRICE_CATALOGS` | off | `on` uses the public catalogs (LiteLLM's price list and OpenRouter's model list). Or name them: `litellm,openrouter`, or `name=URL` for your own. |
+| `TIDE_GATEWAY_PRICE_CATALOGS` | on | The public price lists the gateway reads: LiteLLM's price list and OpenRouter's model list. It downloads them and sends nothing. `off` stops it; or name them: `litellm,openrouter`, or `name=URL` for your own. |
 | `TIDE_GATEWAY_PRICE_CHECK_S` | 21600 | How often prices are compared (every 6 hours). |
 | `TIDE_GATEWAY_PRICE_DRIFT_PERCENT` | 5 | A difference above this percentage is flagged. |
 
@@ -162,8 +164,8 @@ so that a provider URL cannot be used to reach your internal network.
 
 | Variable | |
 | --- | --- |
-| `TIDE_GATEWAY_ALLOW_LOOPBACK` | `1` allows `127.0.0.1` and `localhost`, for a model on the same machine. |
-| `TIDE_GATEWAY_ALLOWED_PRIVATE_HOSTS` | Hosts, IPs or CIDR ranges on your private network that providers may use, separated by commas. |
+| `TIDE_GATEWAY_ALLOW_LOOPBACK` | `1` allows every port of `127.0.0.1` and `localhost`, for a model on the same machine. Ignored, with a warning at start, unless `TIDE_GATEWAY_ADDR` listens on loopback. |
+| `TIDE_GATEWAY_ALLOWED_PRIVATE_HOSTS` | Hosts, IPs or CIDR ranges on your private network that providers may use, separated by commas. An entry with a port, such as `10.0.0.7:8000` or `127.0.0.1:11434`, opens that port alone, not the rest of the address. An entry on the gateway's own machine (`127.0.0.1`, `::1`, `localhost`) counts only while `TIDE_GATEWAY_ADDR` listens on loopback. |
 
 Metadata hosts and the `.internal` and `.local` domains stay blocked whatever
 you set.

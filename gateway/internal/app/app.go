@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/tidert/tidert/gateway/internal/server/routes"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/tidert/tidert/gateway/internal/account"
+	"github.com/tidert/tidert/gateway/internal/accounts"
 	"github.com/tidert/tidert/gateway/internal/audit"
 	"github.com/tidert/tidert/gateway/internal/auth"
 	"github.com/tidert/tidert/gateway/internal/background"
@@ -40,6 +42,7 @@ import (
 	"github.com/tidert/tidert/gateway/internal/ratelimit"
 	"github.com/tidert/tidert/gateway/internal/responsecache"
 	"github.com/tidert/tidert/gateway/internal/routehealth"
+	"github.com/tidert/tidert/gateway/internal/safeurl"
 	"github.com/tidert/tidert/gateway/internal/server"
 	"github.com/tidert/tidert/gateway/internal/telemetry/callspans"
 	"github.com/tidert/tidert/gateway/internal/traces"
@@ -48,8 +51,11 @@ import (
 
 // App is the gateway wired exactly as it runs in production: the binary and
 // the end-to-end tests build it the same way.
+const RestartExitCode = 3
+
 type App struct {
 	Server  *server.Server
+	Restart <-chan struct{}
 	cancel  context.CancelFunc
 	closers []func()
 }
@@ -97,6 +103,10 @@ func tuneDefaultHTTPTransport() {
 
 // Build wires the gateway from its configuration.
 func Build(parent context.Context, cfg config.Config) (*App, error) {
+	safeurl.SetServesLocally(config.ListensLocally(cfg.ListenAddr))
+	if safeurl.LoopbackRequested() && !config.ListensLocally(cfg.ListenAddr) {
+		log.Warn().Str("addr", cfg.ListenAddr).Msg("TIDE_GATEWAY_ALLOW_LOOPBACK is ignored: this gateway listens on the network, so it never calls its own machine. For a model on this server, list its private address and port in TIDE_GATEWAY_ALLOWED_PRIVATE_HOSTS, such as 10.0.0.5:8000")
+	}
 	switch cfg.Dashboard {
 	case "auto", "on", "off":
 	default:
@@ -200,10 +210,20 @@ func Build(parent context.Context, cfg config.Config) (*App, error) {
 	} else if !config.ListensLocally(cfg.ListenAddr) {
 		return nil, fmt.Errorf("authentication is off but the gateway listens on %q, reachable from the network: anyone could use the provider keys and the admin; listen on 127.0.0.1 or configure authentication", cfg.ListenAddr)
 	}
+	var dashboardAccounts *accounts.Store
+	if verifier != nil && pool != nil {
+		dashboardAccounts = accounts.New(pool)
+		verifier.SetAccountSessions(dashboardAccounts)
+	}
 	var localSignIn *auth.LocalSignIn
 	if verifier != nil && config.ListensLocally(cfg.ListenAddr) {
 		localSignIn = auth.NewLocalSignIn()
 		verifier.SetLocalSignIn(localSignIn)
+		if cfg.SetupDatabaseFile != "" {
+			if err := localSignIn.LoadSessions(localSessionsFile(cfg)); err != nil {
+				log.Warn().Err(err).Msg("the dashboard sessions kept across the last restart could not be read")
+			}
+		}
 	}
 	if verifier != nil {
 		log.Info().
@@ -482,10 +502,24 @@ func Build(parent context.Context, cfg config.Config) (*App, error) {
 		prices.Run(ctx, cfg.PriceCheckInterval)
 	}
 
+	restart := make(chan struct{})
+	var restartOnce sync.Once
+	a.Restart = restart
 	a.Server = server.New(cfg, server.Deps{
+		RequestRestart: func() {
+			restartOnce.Do(func() {
+				if localSignIn != nil && cfg.SetupDatabaseFile != "" {
+					if err := localSignIn.SaveSessions(localSessionsFile(cfg)); err != nil {
+						log.Warn().Err(err).Msg("the dashboard sessions could not be kept across the restart: sign in again with tide dev")
+					}
+				}
+				close(restart)
+			})
+		},
 		Client:        account.NewClient(client, acc),
 		Verifier:      verifier,
 		LocalSignIn:   localSignIn,
+		Accounts:      dashboardAccounts,
 		Limiter:       limiter,
 		IPLimiter:     ipLimiter,
 		Recorder:      recorder,
@@ -629,4 +663,8 @@ func liveDone(e db.UsageEvent) live.Done {
 		d.LatencyMS = float64(e.LatencyMS)
 	}
 	return d
+}
+
+func localSessionsFile(cfg config.Config) string {
+	return filepath.Join(filepath.Dir(cfg.SetupDatabaseFile), "local-sessions")
 }

@@ -45,22 +45,15 @@ this machine serves the dashboard only with `TIDE_GATEWAY_DASHBOARD=on`
 ([configuration](./configuration.md#server)). To show your own name, logo
 and colour, see [The dashboard](./dashboard.md#put-your-brand-on-it).
 
-Two features are off by default. Turn them on before you go further, or
-the Traces page stays empty and the API Keys page says that keys are off.
-Create `deploy/quickstart/compose.override.yaml`:
+Traces and API keys are on. Traces are kept 7 days
+(`TIDE_GATEWAY_TRACES_RETENTION_DAYS`). Up to v0.6.3 both were off: set
+`TIDE_GATEWAY_TRACES: "true"` and `TIDE_GATEWAY_API_KEYS_ENABLED: "1"` in
+`deploy/quickstart/compose.override.yaml` under `services.gateway.environment`,
+then run `docker compose up -d gateway` again.
 
-```yaml
-services:
-  gateway:
-    environment:
-      TIDE_GATEWAY_TRACES: "true"
-      TIDE_GATEWAY_TRACES_CONTENT: "true"
-      TIDE_GATEWAY_API_KEYS_ENABLED: "1"
-```
-
-then run `docker compose up -d gateway` again. `TIDE_GATEWAY_TRACES_CONTENT`
-also records the messages themselves; leave it out if your prompts must not be
-stored. Traces are kept 7 days (`TIDE_GATEWAY_TRACES_RETENTION_DAYS`).
+The messages themselves are not stored unless you add
+`TIDE_GATEWAY_TRACES_CONTENT: "true"` there; leave it out if your prompts must
+not be stored.
 
 Open the dashboard and sign in with the admin key.
 
@@ -82,10 +75,21 @@ aggregator. Go to **Providers → New provider**.
 
 :::note Local providers
 The gateway refuses to call loopback and private addresses, so that a stored
-URL cannot be used to reach your internal network. To call a model on the same
-machine (Ollama on `127.0.0.1:11434`), set `TIDE_GATEWAY_ALLOW_LOOPBACK=1`. For
-a model on your private network, list its hosts, IPs or CIDR ranges in
-`TIDE_GATEWAY_ALLOWED_PRIVATE_HOSTS`.
+URL cannot be used to reach your internal network.
+
+- **On your own computer**, [`tide dev`](../install.md#runtime-gateway-and-dashboard-in-one-command)
+  already lets the gateway call Ollama, LM Studio and llama.cpp on their usual
+  ports, and nothing else on the machine.
+- **A gateway you start yourself on `127.0.0.1`** calls one model server on the
+  same machine when you list its address and port, such as
+  `TIDE_GATEWAY_ALLOWED_PRIVATE_HOSTS=127.0.0.1:11434`.
+  `TIDE_GATEWAY_ALLOW_LOOPBACK=1` opens every port of the machine instead.
+- **A gateway open to the network**, as in the cloud, never calls its own
+  machine: both settings above are ignored for `127.0.0.1`, `::1` and
+  `localhost`, and the gateway says so when it starts. For a model on the same
+  server or on your private network, list its private address and port, such
+  as `10.0.0.5:8000`, or its hosts, IPs or CIDR ranges, in
+  `TIDE_GATEWAY_ALLOWED_PRIVATE_HOSTS`.
 :::
 
 ## 3. Add its key
